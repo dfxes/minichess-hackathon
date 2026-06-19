@@ -6,12 +6,16 @@ struct PVSParams {
     bool use_kp_eval = true;
     bool use_eval_mobility = true;
     bool report_partial = true;
+    int quiescence_depth = 2;
+    int draw_contempt = 30;
 
     static PVSParams from_map(const ParamMap& m){
         PVSParams p;
         p.use_kp_eval       = param_bool(m, "UseKPEval", true);
         p.use_eval_mobility = param_bool(m, "UseEvalMobility", true);
         p.report_partial    = param_bool(m, "ReportPartial", true);
+        p.quiescence_depth  = param_int(m, "QuiescenceDepth", 2);
+        p.draw_contempt     = param_int(m, "DrawContempt", 30);
         return p;
     }
 };
