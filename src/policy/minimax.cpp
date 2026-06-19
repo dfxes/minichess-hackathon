@@ -112,6 +112,15 @@ SearchResult MiniMax::search(
         state->get_legal_actions();
     }
 
+    if(state->legal_actions.empty()){
+        result.best_move = Move();
+        result.score = 0;
+        result.seldepth = ctx.seldepth;
+        result.nodes = ctx.nodes;
+        return result;
+    }
+
+    result.best_move = state->legal_actions[0];
 
     int best_score = M_MAX - 10;
     int move_index = 0;
@@ -135,6 +144,7 @@ SearchResult MiniMax::search(
             // keep this move if it is the best so far
             best_score = score;
             result.best_move = action;
+            result.pv = {result.best_move};
             //目前這步的分數 score 比目前最好的 best_score 還高
             //更新最高分 並把這步 action 記成最佳走法
 
@@ -150,6 +160,9 @@ SearchResult MiniMax::search(
         result.score = best_score;
         result.seldepth = ctx.seldepth;
         result.nodes = ctx.nodes;
+        if(result.pv.empty()){
+            result.pv = {result.best_move};
+        }
         return result;
 } 
 

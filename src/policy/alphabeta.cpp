@@ -153,6 +153,16 @@ SearchResult AlphaBeta::search(
         state->get_legal_actions();
     }
 
+    if(state->legal_actions.empty()){
+        result.best_move = Move();
+        result.score = 0;
+        result.seldepth = ctx.seldepth;
+        result.nodes = ctx.nodes;
+        return result;
+    }
+
+    result.best_move = state->legal_actions[0];
+
     int best_score = M_MAX;
     int alpha = M_MAX;
     int beta = P_MAX;
@@ -192,6 +202,7 @@ SearchResult AlphaBeta::search(
         if(score > best_score){
             best_score = score;
             result.best_move = action;
+            result.pv = {result.best_move};
 
             if(p.report_partial && ctx.on_root_update){
                 ctx.on_root_update({
@@ -214,6 +225,9 @@ SearchResult AlphaBeta::search(
     result.score = best_score;
     result.seldepth = ctx.seldepth;
     result.nodes = ctx.nodes;
+    if(result.pv.empty()){
+        result.pv = {result.best_move};
+    }
 
     return result;
 }

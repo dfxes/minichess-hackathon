@@ -324,6 +324,7 @@ SearchResult Quiescence::search(
 
     if(!state->legal_actions.empty()){
         result.best_move = state->legal_actions[0];
+        result.pv = {result.best_move};
     }
 
     int best_score = M_MAX;
@@ -363,6 +364,7 @@ SearchResult Quiescence::search(
         if(score > best_score){
             best_score = score;
             result.best_move = action;
+            result.pv = {result.best_move};
 
             if(p.report_partial && ctx.on_root_update){
                 ctx.on_root_update({
@@ -385,6 +387,9 @@ SearchResult Quiescence::search(
     result.score = best_score;
     result.seldepth = ctx.seldepth;
     result.nodes = ctx.nodes;
+    if(result.pv.empty() && !state->legal_actions.empty()){
+        result.pv = {result.best_move};
+    }
 
     return result;
 }
