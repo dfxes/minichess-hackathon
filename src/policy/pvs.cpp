@@ -1,9 +1,37 @@
 #include <utility>
 #include <algorithm>
 #include <cstdlib>
+#include <array>
+#include <unordered_map>
 #include "state.hpp"
 #include "pvs.hpp"
 
+namespace {
+/* 置換表節點的分數種類：
+ * - EXACT：這個分數就是該局面的精確搜尋值
+ * - LOWER：實際分數至少有這麼高，通常來自 alpha/beta 截斷
+ * - UPPER：實際分數最多只有這麼高，代表搜尋時沒有超過 alpha
+ */
+enum TTFlag { TT_EXACT, TT_LOWER, TT_UPPER };
+
+struct TTEntry {
+    int depth;
+    int score;
+    TTFlag flag;
+};
+
+thread_local std::unordered_map<uint64_t, TTEntry> tt;
+thread_local std::array<std::array<Move, 2>, 128> killers{};
+
+static bool same_move(const Move& a, const Move& b){
+    return a.first == b.first && a.second == b.second;
+}
+}
+
+/* noisy move 代表會立刻改變戰術局面的走法。
+ * Quiescence search 只延伸吃子和升變，避免剛好停在吃子交換的中間，
+ * 導致評估值看起來太樂觀或太悲觀。
+ */
 static bool is_noisy(State *state, const Move& action){
     int opp = 1 - state->player;
 
@@ -29,6 +57,10 @@ static bool is_noisy(State *state, const Move& action){
     return false;
 }
 
+/* 走法排序用的啟發式分數。
+ * 吃子採用類似 MVV-LVA 的概念：吃到越貴的棋越優先，
+ * 兵升變會加分，吃王則自然會排在最前面。
+ */
 static int move_score(State *state, const Move& mv){
     int opp = 1 - state->player;
 
@@ -48,9 +80,61 @@ static int move_score(State *state, const Move& mv){
         100000
     };
 
-    return value[captured];
+    int score = value[captured] * 10;
+
+    int mover = state->piece_at(
+        state->player,
+        (int)mv.first.first,
+        (int)mv.first.second
+    );
+    if(captured){
+        score -= value[mover];
+    }
+
+    if(mover == 1){
+        int to_r = (int)(mv.second.first % BOARD_H);
+        if(to_r == 0 || to_r == BOARD_H - 1){
+            score += 3000;
+        }
+    }
+
+    return score;
 }
 
+/* 綜合戰術排序和 killer move 的排序分數。
+ * killer move 是之前在同一層造成 beta cutoff 的安靜步，
+ * 提早搜尋它通常可以更快剪枝。
+ */
+static int ordered_score(State *state, const Move& mv, int ply){
+    int score = move_score(state, mv);
+
+    if(ply >= 0 && ply < (int)killers.size()){
+        if(same_move(mv, killers[ply][0])){
+            score += 900000;
+        }else if(same_move(mv, killers[ply][1])){
+            score += 800000;
+        }
+    }
+
+    return score;
+}
+
+/* 每一層最多記兩個 killer move。 */
+static void remember_killer(const Move& mv, int ply){
+    if(ply < 0 || ply >= (int)killers.size()){
+        return;
+    }
+    if(same_move(mv, killers[ply][0])){
+        return;
+    }
+    killers[ply][1] = killers[ply][0];
+    killers[ply][0] = mv;
+}
+
+/* qsearch 使用的靜態評估。
+ * 先呼叫 State::evaluate()，再補一點行動力和靠近敵王的壓力分數，
+ * 讓戰術延伸後的葉節點比較更細緻。
+ */
 static int pvs_static_eval(
     State *state,
     const PVSParams& p,
@@ -98,6 +182,10 @@ static int pvs_static_eval(
     return score;
 }
 
+/* Quiescence search。
+ * 一般搜尋到 depth 0 後，只繼續搜尋吃子和升變。
+ * 這可以降低 horizon effect，避免引擎在明顯的回吃或升變前就停止評估。
+ */
 static int qsearch(
     State *state,
     int depth,
@@ -135,6 +223,9 @@ static int qsearch(
     history.push(state->hash());
 
     int stand_pat = pvs_static_eval(state, p, history);
+    /* stand-pat 表示「不走任何戰術步」的目前評估。
+     * 如果這個分數已經超過 beta，對手不會讓這條分支發生，可以直接剪枝。
+     */
     if(depth <= 0 || stand_pat >= beta){
         history.pop(state->hash());
         return stand_pat;
@@ -185,6 +276,11 @@ static int qsearch(
     return alpha;
 }
 
+/* Principal Variation Search。
+ * 第一個子節點用完整 alpha-beta window 搜尋，假設它是主變例。
+ * 其他子節點先用很窄的 null window 試探；只有看起來可能變好的走法，
+ * 才重新用完整 window 搜尋。排序夠好時，PVS 會比普通 alpha-beta 更快。
+ */
 int PVS::eval_ctx(
     State *state,
     int depth,
@@ -218,6 +314,26 @@ int PVS::eval_ctx(
     if(state->check_repetition(history, rep_score)){
         return rep_score == 0 ? -p.draw_contempt : rep_score;
     }
+
+    uint64_t key = state->hash();
+    auto it = tt.find(key);
+    int original_alpha = alpha;
+    int original_beta = beta;
+    /* 如果置換表裡有同局面，而且搜尋深度足夠，就直接重用結果。 */
+    if(it != tt.end() && it->second.depth >= depth){
+        const TTEntry& entry = it->second;
+        if(entry.flag == TT_EXACT){
+            return entry.score;
+        }
+        if(entry.flag == TT_LOWER){
+            alpha = std::max(alpha, entry.score);
+        }else if(entry.flag == TT_UPPER){
+            beta = std::min(beta, entry.score);
+        }
+        if(alpha >= beta){
+            return entry.score;
+        }
+    }
     history.push(state->hash());
 
     if(depth <= 0){
@@ -240,8 +356,8 @@ int PVS::eval_ctx(
     std::vector<Move> actions = state->legal_actions;
 
     std::sort(actions.begin(), actions.end(),
-        [state](const Move& a, const Move& b){
-            return move_score(state, a) > move_score(state, b);
+        [state, ply](const Move& a, const Move& b){
+            return ordered_score(state, a, ply) > ordered_score(state, b, ply);
         }
     );
 
@@ -251,12 +367,15 @@ int PVS::eval_ctx(
         int raw;
 
         if(first_child){
+            /* 第一個走法當成主變例候選，用完整 window 搜尋。 */
             raw = eval_ctx(next, depth - 1, -beta, -alpha, history, ply + 1, ctx, p);
             first_child = false;
         }else{
+            /* null-window 試探：通常足以證明這步不會比目前最佳步好。 */
             raw = eval_ctx(next, depth - 1, -alpha - 1, -alpha, history, ply + 1, ctx, p);
             int score_probe = same ? raw : -raw;
             if(score_probe > alpha && score_probe < beta){
+                /* 如果試探結果可能提高 alpha，就用完整 window 重新確認。 */
                 raw = eval_ctx(next, depth - 1, -beta, -alpha, history, ply + 1, ctx, p);
             }
         }
@@ -271,13 +390,29 @@ int PVS::eval_ctx(
             alpha = best_score;
         }
         if(alpha >= beta){
+            if(!is_noisy(state, action)){
+                remember_killer(action, ply);
+            }
             break;
         }
     }
 
     history.pop(state->hash());
+    /* 把結果存進置換表，之後遇到相同局面可以省掉重複搜尋。 */
+    TTFlag flag = TT_EXACT;
+    if(best_score <= original_alpha){
+        flag = TT_UPPER;
+    }else if(best_score >= original_beta){
+        flag = TT_LOWER;
+    }
+    tt[key] = {depth, best_score, flag};
     return best_score;
 }
+
+/* Root search。
+ * 這裡負責選出真正要下的那一步。
+ * 也會先保留一個合法步當 fallback，避免 timeout 或 stop 時輸出非法步。
+ */
 
 SearchResult PVS::search(
     State *state,
@@ -290,11 +425,27 @@ SearchResult PVS::search(
     SearchResult result;
     result.depth = depth;
 
+    if(depth <= 1){
+        /* 每次 go command 的 iterative deepening 都會從 depth 1 開始。
+         * 這裡順便控制置換表大小，並重置這輪搜尋的 killer moves。
+         */
+        if(tt.size() > 200000){
+            tt.clear();
+        }
+        for(auto& row : killers){
+            row[0] = Move();
+            row[1] = Move();
+        }
+    }
+
     if(!state->legal_actions.size()){
         state->get_legal_actions();
     }
 
     if(!state->legal_actions.empty()){
+        /* 合法步 fallback。
+         * 如果時間到之前還沒找到更好的步，UBGI 仍然可以輸出這個合法步。
+         */
         result.best_move = state->legal_actions[0];
         result.pv = {result.best_move};
     }
@@ -307,7 +458,7 @@ SearchResult PVS::search(
 
     std::sort(actions.begin(), actions.end(),
         [state](const Move& a, const Move& b){
-            return move_score(state, a) > move_score(state, b);
+            return ordered_score(state, a, 0) > ordered_score(state, b, 0);
         }
     );
 
@@ -364,6 +515,9 @@ SearchResult PVS::search(
     return result;
 }
 
+/* PVS 預設參數。
+ * DrawContempt 會讓重複/和棋稍微扣分，鼓勵引擎在限時搜尋中繼續找勝機。
+ */
 ParamMap PVS::default_params(){
     return {
         {"UseKPEval", "true"},
