@@ -7,13 +7,58 @@
 #include "pvs.hpp"
 
 namespace {
-/* 置換表節點的分數種類：
- * - EXACT：這個分數就是該局面的精確搜尋值
- * - LOWER：實際分數至少有這麼高，通常來自 alpha/beta 截斷
- * - UPPER：實際分數最多只有這麼高，代表搜尋時沒有超過 alpha
+/*============================================================
+ * Transposition Table (TT)
+ *
+ * TT 用來記錄「已經搜尋過的局面」。
+ * 在棋類搜尋中，不同走法順序可能會走到同一個棋盤狀態。
+ *
+ * 例如：
+ *   A -> B -> D
+ *   A -> C -> D
+ *
+ * 兩條路最後都到達 D，如果沒有 TT，D 會被重複搜尋。
+ * 有 TT 之後，第一次算完 D，就把結果存起來；
+ * 下次再遇到 D，就可以直接查表，減少節點數。
+ *============================================================*/
+
+/* TTFlag 表示 TT 裡存的分數是哪一種性質。
+ *
+ * TT_EXACT:
+ *   代表這個 score 是完整搜尋後的精確分數。
+ *
+ * TT_LOWER:
+ *   代表真實分數 >= score。
+ *   通常是因為搜尋時 score >= beta，發生 beta cutoff。
+ *
+ * TT_UPPER:
+ *   代表真實分數 <= score。
+ *   通常是因為搜尋結果沒有超過原本的 alpha。
+ *   詳見 if(best_score <= original_alpha){ ...
  */
 enum TTFlag { TT_EXACT, TT_LOWER, TT_UPPER };
 
+/* TTEntry 是 TT 裡每一筆資料的內容。
+ *
+ * depth:
+ *   這筆資料是用多深的搜尋得到的。
+ *   只有當 TT 裡的 depth >= 目前需要的 depth 時，
+ *   這筆資料才足夠可靠，可以重用。
+ *
+ * score:
+ *   這個局面的評估分數。
+ *
+ * flag:
+ *   說明 score 是精確值、下界或上界。
+ *
+ * best_move:
+ *   之前搜尋這個局面時找到的最佳走法。
+ *   之後再次遇到同局面時，可以優先搜尋這步，
+ *   讓 alpha-beta / PVS 更容易剪枝。
+ *
+ * has_move:
+ *   表示 best_move 是否有效。
+ */
 struct TTEntry {
     int depth;
     int score;
@@ -23,12 +68,17 @@ struct TTEntry {
 };
 
 thread_local std::unordered_map<uint64_t, TTEntry> tt;
-thread_local std::array<std::array<Move, 2>, 128> killers{};
 
+/* killers 不是 TT，是 killer move table。
+ * 這裡先放著，後面解釋 killer move 時再補。*/
+thread_local std::array<std::array<Move, 2>, 128> killers{};
+/* 判斷兩個 Move 是否完全一樣。
+ * Move 由起點 first 和終點 second 組成。*/
 static bool same_move(const Move& a, const Move& b){
     return a.first == b.first && a.second == b.second;
 }
 
+//終點位置是不是敵王
 static bool is_king_capture(State *state, const Move& action){
     return state->piece_at(
         1 - state->player,
@@ -37,29 +87,14 @@ static bool is_king_capture(State *state, const Move& action){
     ) == 6;
 }
 
-static int child_alpha(int alpha, int beta, bool same){
-    return same ? alpha : -beta;
 }
 
-static int child_beta(int alpha, int beta, bool same){
-    return same ? beta : -alpha;
-}
-
-static int child_null_alpha(int alpha, bool same){
-    return same ? alpha : -alpha - 1;
-}
-
-static int child_null_beta(int alpha, bool same){
-    return same ? alpha + 1 : -alpha;
-}
-}
-
-/* noisy move 代表會立刻改變戰術局面的走法。
+/* noisy move 代表會讓局面劇烈改變的走法。
  * Quiescence search 只延伸吃子和升變，避免剛好停在吃子交換的中間，
  * 導致評估值看起來太樂觀或太悲觀。
  */
 static bool is_noisy(State *state, const Move& action){
-    int opp = 1 - state->player;
+    int opp = 1 - state->player;    //state->player = 0: 白方
 
     if(state->piece_at(
         opp,
@@ -67,13 +102,13 @@ static bool is_noisy(State *state, const Move& action){
         (int)action.second.second
     ) != 0){
         return true;
-    }
+    }   //下個目的地是否為對方棋子: 吃子
 
     int mover = state->piece_at(
         state->player,
         (int)action.first.first,
         (int)action.first.second
-    );
+    );//if 兵走 mover==1
 
     if(mover == 1){
         int to_r = (int)(action.second.first % BOARD_H);
@@ -94,7 +129,7 @@ static int move_score(State *state, const Move& mv){
         opp,
         (int)mv.second.first,
         (int)mv.second.second
-    );
+    );//這一步吃到棋子的序號
 
     static const int value[7] = {
         0,
@@ -112,7 +147,8 @@ static int move_score(State *state, const Move& mv){
         state->player,
         (int)mv.first.first,
         (int)mv.first.second
-    );
+    );//看是誰吃的(Most Valuable Victim - Least Valuable Attacker)
+
     if(captured){
         score -= value[mover];
     }
@@ -122,7 +158,7 @@ static int move_score(State *state, const Move& mv){
         if(to_r == 0 || to_r == BOARD_H - 1){
             score += 3000;
         }
-    }
+    }//升變優先搜尋
 
     return score;
 }
@@ -134,7 +170,7 @@ static int move_score(State *state, const Move& mv){
 static int ordered_score(State *state, const Move& mv, int ply){
     int score = move_score(state, mv);
 
-    if(ply >= 0 && ply < (int)killers.size()){
+    if(ply >= 0 && ply < (int)killers.size()){  //killers[ply]: 在第 ply 層曾經造成剪枝的好步
         if(same_move(mv, killers[ply][0])){
             score += 900000;
         }else if(same_move(mv, killers[ply][1])){
@@ -170,13 +206,13 @@ static int pvs_static_eval(
         p.use_kp_eval,
         p.use_eval_mobility,
         &history
-    );
+    );//先算基礎分數
 
     if(state->legal_actions.empty() && state->game_state == UNKNOWN){
         state->get_legal_actions();
     }
 
-    score += (int)state->legal_actions.size();
+    score += (int)state->legal_actions.size();//可以走的步越多，局面通常越好
 
     int self_kr = -1, self_kc = -1;
     int opp_kr = -1, opp_kc = -1;
@@ -184,7 +220,7 @@ static int pvs_static_eval(
     auto self_board = state->board.board[state->player];
     auto opp_board = state->board.board[1 - state->player];
 
-    for(int r = 0; r < BOARD_H; r++){
+    for(int r = 0; r < BOARD_H; r++){   //紀錄王的位置
         for(int c = 0; c < BOARD_W; c++){
             if(self_board[r][c] == 6){
                 self_kr = r;
@@ -202,7 +238,7 @@ static int pvs_static_eval(
             std::abs(self_kr - opp_kr),
             std::abs(self_kc - opp_kc)
         );
-        score += 10 - dist;
+        score += 10 - dist; //鼓勵靠近敵王，增加攻擊壓力
     }
 
     return score;
@@ -210,8 +246,7 @@ static int pvs_static_eval(
 
 /* Quiescence search。
  * 一般搜尋到 depth 0 後，只繼續搜尋吃子和升變。
- * 這可以降低 horizon effect，避免引擎在明顯的回吃或升變前就停止評估。
- */
+ * 這可以降低 horizon effect，避免引擎在明顯的回吃或升變前就停止評估。*/
 static int qsearch(
     State *state,
     int depth,
@@ -226,7 +261,8 @@ static int qsearch(
 
     if(ply > ctx.seldepth){
         ctx.seldepth = ply;
-    }
+    }//更新目前搜尋到最深第幾層
+
     if(ctx.stop){
         return 0;
     }
@@ -237,14 +273,15 @@ static int qsearch(
     if(state->game_state == WIN){
         return P_MAX - ply;
     }
+
     if(state->game_state == DRAW){
         return -p.draw_contempt;
-    }
+    }//和棋扣一點分，鼓勵不要一直走和棋。
 
     int rep_score;
     if(state->check_repetition(history, rep_score)){
         return rep_score == 0 ? -p.draw_contempt : rep_score;
-    }
+    }//如果三次重複，通常是和棋，所以也扣 draw_contempt
 
     history.push(state->hash());
 
@@ -273,7 +310,6 @@ static int qsearch(
         }
 
         State* next = state->next_state(action);
-        bool same = next->same_player_as_parent();
 
         int raw = qsearch(
             next,
@@ -286,7 +322,7 @@ static int qsearch(
             p
         );
 
-        int score = same ? raw : -raw;
+        int score = -raw;   //Negamax
         delete next;
 
         if(score >= beta){
@@ -407,7 +443,6 @@ int PVS::eval_ctx(
 
     for(auto& action : actions){
         State* next = state->next_state(action);
-        bool same = next->same_player_as_parent();
         int raw;
 
         if(first_child){
@@ -415,8 +450,8 @@ int PVS::eval_ctx(
             raw = eval_ctx(
                 next,
                 depth - 1,
-                child_alpha(alpha, beta, same),
-                child_beta(alpha, beta, same),
+                -beta,
+                -alpha,
                 history,
                 ply + 1,
                 ctx,
@@ -428,21 +463,21 @@ int PVS::eval_ctx(
             raw = eval_ctx(
                 next,
                 depth - 1,
-                child_null_alpha(alpha, same),
-                child_null_beta(alpha, same),
+                -alpha - 1,
+                -alpha,
                 history,
                 ply + 1,
                 ctx,
                 p
             );
-            int score_probe = same ? raw : -raw;
+            int score_probe = -raw;
             if(score_probe > alpha && score_probe < beta){
                 /* 如果試探結果可能提高 alpha，就用完整 window 重新確認。 */
                 raw = eval_ctx(
                     next,
                     depth - 1,
-                    child_alpha(alpha, beta, same),
-                    child_beta(alpha, beta, same),
+                    -beta,
+                    -alpha,
                     history,
                     ply + 1,
                     ctx,
@@ -451,7 +486,7 @@ int PVS::eval_ctx(
             }
         }
 
-        int score = same ? raw : -raw;
+        int score = -raw;
         delete next;
 
         if(score > best_score){
@@ -529,9 +564,8 @@ SearchResult PVS::search(
     }
 
     if(!state->legal_actions.empty()){
-        /* 合法步 fallback。
-         * 如果時間到之前還沒找到更好的步，UBGI 仍然可以輸出這個合法步。
-         */
+        /* 合法步 fallback。(保底)
+         * 如果時間到之前還沒找到更好的步，UBGI 仍然可以輸出這個合法步。*/
         result.best_move = state->legal_actions[0];
         result.pv = {result.best_move};
     }
@@ -539,6 +573,12 @@ SearchResult PVS::search(
     int best_score = M_MAX;
     int alpha = M_MAX;
     int beta = P_MAX;
+
+    /*
+    這個 root 局面以前搜過嗎？
+    如果搜過，有沒有記得最佳步？
+    如果有，就讓那步等等排序時排很前面。
+    */
 
     std::vector<Move> actions = state->legal_actions;
     uint64_t root_key = state->hash();
@@ -550,6 +590,7 @@ SearchResult PVS::search(
         has_tt_move = true;
     }
 
+    //排序
     std::sort(actions.begin(), actions.end(),
         [state, has_tt_move, tt_move](const Move& a, const Move& b){
             int as = ordered_score(state, a, 0);
@@ -569,19 +610,18 @@ SearchResult PVS::search(
     int move_index = 0;
     int total_moves = (int)actions.size();
     bool first_child = true;
-
+    //開始搜尋
     for(auto& action : actions){
 
         State* next = state->next_state(action);
-        bool same = next->same_player_as_parent();
         int raw;
 
         if(first_child){
             raw = eval_ctx(
                 next,
                 depth - 1,
-                child_alpha(alpha, beta, same),
-                child_beta(alpha, beta, same),
+                -beta,
+                -alpha,
                 history,
                 1,
                 ctx,
@@ -592,20 +632,20 @@ SearchResult PVS::search(
             raw = eval_ctx(
                 next,
                 depth - 1,
-                child_null_alpha(alpha, same),
-                child_null_beta(alpha, same),
+                -alpha - 1,
+                -alpha,
                 history,
                 1,
                 ctx,
                 p
             );
-            int score_probe = same ? raw : -raw;
+            int score_probe = -raw;
             if(score_probe > alpha && score_probe < beta){
                 raw = eval_ctx(
                     next,
                     depth - 1,
-                    child_alpha(alpha, beta, same),
-                    child_beta(alpha, beta, same),
+                    -beta,
+                    -alpha,
                     history,
                     1,
                     ctx,
@@ -614,7 +654,7 @@ SearchResult PVS::search(
             }
         }
 
-        int score = same ? raw : -raw;
+        int score = -raw;   //Negamax
         delete next;
 
         if(score > best_score){
