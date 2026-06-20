@@ -42,6 +42,19 @@ static void send(const std::string& msg){
     std::cout << msg << std::endl;
 }
 
+static Move find_king_capture(State& state){
+    for(const auto& move : state.legal_actions){
+        if(state.piece_at(
+            1 - state.player,
+            static_cast<int>(move.second.first),
+            static_cast<int>(move.second.second)
+        ) == 6){
+            return move;
+        }
+    }
+    return state.legal_actions.empty() ? Move() : state.legal_actions[0];
+}
+
 
 /* === Move Conversion === */
 
@@ -298,7 +311,7 @@ static void do_search(
     }
     if(state.game_state == WIN){
         if(alive()){
-            send("bestmove " + move_to_str(state.legal_actions[0]));
+            send("bestmove " + move_to_str(find_king_capture(state)));
             g_bestmove_sent = true;
         }
         g_searching = false;

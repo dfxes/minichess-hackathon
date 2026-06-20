@@ -18,6 +18,8 @@ struct TTEntry {
     int depth;
     int score;
     TTFlag flag;
+    Move best_move;
+    bool has_move;
 };
 
 thread_local std::unordered_map<uint64_t, TTEntry> tt;
@@ -25,6 +27,30 @@ thread_local std::array<std::array<Move, 2>, 128> killers{};
 
 static bool same_move(const Move& a, const Move& b){
     return a.first == b.first && a.second == b.second;
+}
+
+static bool is_king_capture(State *state, const Move& action){
+    return state->piece_at(
+        1 - state->player,
+        (int)action.second.first,
+        (int)action.second.second
+    ) == 6;
+}
+
+static int child_alpha(int alpha, int beta, bool same){
+    return same ? alpha : -beta;
+}
+
+static int child_beta(int alpha, int beta, bool same){
+    return same ? beta : -alpha;
+}
+
+static int child_null_alpha(int alpha, bool same){
+    return same ? alpha : -alpha - 1;
+}
+
+static int child_null_beta(int alpha, bool same){
+    return same ? alpha + 1 : -alpha;
 }
 }
 
@@ -351,13 +377,31 @@ int PVS::eval_ctx(
     }
 
     int best_score = M_MAX;
+    Move best_move;
+    bool has_best_move = false;
     bool first_child = true;
 
     std::vector<Move> actions = state->legal_actions;
+    Move tt_move;
+    bool has_tt_move = false;
+    if(it != tt.end() && it->second.has_move){
+        tt_move = it->second.best_move;
+        has_tt_move = true;
+    }
 
     std::sort(actions.begin(), actions.end(),
-        [state, ply](const Move& a, const Move& b){
-            return ordered_score(state, a, ply) > ordered_score(state, b, ply);
+        [state, ply, has_tt_move, tt_move](const Move& a, const Move& b){
+            int as = ordered_score(state, a, ply);
+            int bs = ordered_score(state, b, ply);
+            if(has_tt_move){
+                if(same_move(a, tt_move)){
+                    as += 1000000;
+                }
+                if(same_move(b, tt_move)){
+                    bs += 1000000;
+                }
+            }
+            return as > bs;
         }
     );
 
@@ -368,15 +412,42 @@ int PVS::eval_ctx(
 
         if(first_child){
             /* 第一個走法當成主變例候選，用完整 window 搜尋。 */
-            raw = eval_ctx(next, depth - 1, -beta, -alpha, history, ply + 1, ctx, p);
+            raw = eval_ctx(
+                next,
+                depth - 1,
+                child_alpha(alpha, beta, same),
+                child_beta(alpha, beta, same),
+                history,
+                ply + 1,
+                ctx,
+                p
+            );
             first_child = false;
         }else{
             /* null-window 試探：通常足以證明這步不會比目前最佳步好。 */
-            raw = eval_ctx(next, depth - 1, -alpha - 1, -alpha, history, ply + 1, ctx, p);
+            raw = eval_ctx(
+                next,
+                depth - 1,
+                child_null_alpha(alpha, same),
+                child_null_beta(alpha, same),
+                history,
+                ply + 1,
+                ctx,
+                p
+            );
             int score_probe = same ? raw : -raw;
             if(score_probe > alpha && score_probe < beta){
                 /* 如果試探結果可能提高 alpha，就用完整 window 重新確認。 */
-                raw = eval_ctx(next, depth - 1, -beta, -alpha, history, ply + 1, ctx, p);
+                raw = eval_ctx(
+                    next,
+                    depth - 1,
+                    child_alpha(alpha, beta, same),
+                    child_beta(alpha, beta, same),
+                    history,
+                    ply + 1,
+                    ctx,
+                    p
+                );
             }
         }
 
@@ -385,6 +456,8 @@ int PVS::eval_ctx(
 
         if(score > best_score){
             best_score = score;
+            best_move = action;
+            has_best_move = true;
         }
         if(best_score > alpha){
             alpha = best_score;
@@ -405,7 +478,7 @@ int PVS::eval_ctx(
     }else if(best_score >= original_beta){
         flag = TT_LOWER;
     }
-    tt[key] = {depth, best_score, flag};
+    tt[key] = {depth, best_score, flag, best_move, has_best_move};
     return best_score;
 }
 
@@ -442,6 +515,19 @@ SearchResult PVS::search(
         state->get_legal_actions();
     }
 
+    if(state->game_state == WIN){
+        for(auto& action : state->legal_actions){
+            if(is_king_capture(state, action)){
+                result.best_move = action;
+                result.pv = {result.best_move};
+                result.score = P_MAX;
+                result.seldepth = ctx.seldepth;
+                result.nodes = ctx.nodes;
+                return result;
+            }
+        }
+    }
+
     if(!state->legal_actions.empty()){
         /* 合法步 fallback。
          * 如果時間到之前還沒找到更好的步，UBGI 仍然可以輸出這個合法步。
@@ -455,10 +541,28 @@ SearchResult PVS::search(
     int beta = P_MAX;
 
     std::vector<Move> actions = state->legal_actions;
+    uint64_t root_key = state->hash();
+    Move tt_move;
+    bool has_tt_move = false;
+    auto root_it = tt.find(root_key);
+    if(root_it != tt.end() && root_it->second.has_move){
+        tt_move = root_it->second.best_move;
+        has_tt_move = true;
+    }
 
     std::sort(actions.begin(), actions.end(),
-        [state](const Move& a, const Move& b){
-            return ordered_score(state, a, 0) > ordered_score(state, b, 0);
+        [state, has_tt_move, tt_move](const Move& a, const Move& b){
+            int as = ordered_score(state, a, 0);
+            int bs = ordered_score(state, b, 0);
+            if(has_tt_move){
+                if(same_move(a, tt_move)){
+                    as += 1000000;
+                }
+                if(same_move(b, tt_move)){
+                    bs += 1000000;
+                }
+            }
+            return as > bs;
         }
     );
 
@@ -473,13 +577,40 @@ SearchResult PVS::search(
         int raw;
 
         if(first_child){
-            raw = eval_ctx(next, depth - 1, -beta, -alpha, history, 1, ctx, p);
+            raw = eval_ctx(
+                next,
+                depth - 1,
+                child_alpha(alpha, beta, same),
+                child_beta(alpha, beta, same),
+                history,
+                1,
+                ctx,
+                p
+            );
             first_child = false;
         }else{
-            raw = eval_ctx(next, depth - 1, -alpha - 1, -alpha, history, 1, ctx, p);
+            raw = eval_ctx(
+                next,
+                depth - 1,
+                child_null_alpha(alpha, same),
+                child_null_beta(alpha, same),
+                history,
+                1,
+                ctx,
+                p
+            );
             int score_probe = same ? raw : -raw;
             if(score_probe > alpha && score_probe < beta){
-                raw = eval_ctx(next, depth - 1, -beta, -alpha, history, 1, ctx, p);
+                raw = eval_ctx(
+                    next,
+                    depth - 1,
+                    child_alpha(alpha, beta, same),
+                    child_beta(alpha, beta, same),
+                    history,
+                    1,
+                    ctx,
+                    p
+                );
             }
         }
 
@@ -511,6 +642,9 @@ SearchResult PVS::search(
     result.nodes = ctx.nodes;
     if(result.pv.empty() && !state->legal_actions.empty()){
         result.pv = {result.best_move};
+    }
+    if(!state->legal_actions.empty()){
+        tt[root_key] = {depth, best_score, TT_EXACT, result.best_move, true};
     }
     return result;
 }
